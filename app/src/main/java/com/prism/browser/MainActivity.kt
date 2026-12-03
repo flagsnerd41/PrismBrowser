@@ -4,9 +4,10 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.app.Activity
-import android.app.AlertDialog
 import android.app.DownloadManager
 import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -15,19 +16,27 @@ import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.RenderEffect
+import android.graphics.RuntimeShader
 import android.graphics.Shader
+import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.text.TextUtils
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
+import android.view.PixelCopy
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.Interpolator
@@ -44,14 +53,22 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import eightbitlab.com.blurview.BlurTarget
 import eightbitlab.com.blurview.BlurView
+import kotlin.math.abs
+
+/** Set to false to disable the AGSL edge-refraction "lens" on glass pills (Android 13+ only). */
+private const val LENS_EFFECT = true
 
 class MainActivity : Activity() {
     private enum class Bar { EXPANDED, COMPACT, EDITING }
 
+    private class TabInfo(var url: String? = null, var title: String? = null, var thumb: Bitmap? = null)
+
+    private lateinit var rootView: FrameLayout
     private lateinit var webView: WebView
     private lateinit var blurTarget: BlurTarget
     private lateinit var addressBar: EditText
@@ -66,9 +83,13 @@ class MainActivity : Activity() {
     private lateinit var reloadBlur: BlurView
     private lateinit var toolbar: LinearLayout
     private lateinit var header: FrameLayout
+    private lateinit var headerBg: View
     private lateinit var headerTitle: TextView
-    private val fadeBlurLayers = mutableListOf<BlurView>()
-    private val tabs = mutableListOf<String?>(null)
+    private lateinit var pullBlob: FrameLayout
+    private lateinit var pullIcon: View
+    private val headerGlass = mutableListOf<LiquidGlassDrawable>()
+    private val headerIcons = mutableListOf<View>()
+    private val tabs = mutableListOf(TabInfo())
     private var currentTab = 0
     private var desktopMode = false
     private val desktopUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -77,14 +98,32 @@ class MainActivity : Activity() {
     private val ink = Color.rgb(20, 21, 27)
     private val muted = Color.rgb(157, 160, 175)
     private val accent = Color.rgb(190, 174, 255)
+    private val baseUiFlags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+        View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+        View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
 
-    // Safari-style morphing toolbar state.
+    private var statusInsetPx = 0
+    private var navInsetPx = 0
+
+    // Morphing toolbar state.
     private var barState = Bar.EXPANDED
-    private var sideProgress = 0f   // 0 = nav + reload pills visible, 1 = merged into the address pill
-    private var shrinkProgress = 0f // 0 = full height, 1 = minimized pill
+    private var sideProgress = 0f
+    private var shrinkProgress = 0f
     private var morphAnimator: ValueAnimator? = null
     private var scrollAccum = 0
     private var currentUrl = ""
+
+    // Adaptive header tint.
+    private var headerColor = Color.rgb(20, 21, 27)
+    private var headerAnim: ValueAnimator? = null
+
+    // Pull to refresh.
+    private var pullStartY = -1f
+    private var pullProgress = 0f
+    private var pulling = false
+
+    // Overlays (tab overview, menu, bookmarks sheet).
+    private var activeDismiss: (() -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -92,27 +131,67 @@ class MainActivity : Activity() {
         window.navigationBarColor = Color.TRANSPARENT
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         @Suppress("DEPRECATION")
-        window.decorView.systemUiVisibility =
-            View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
-            View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+        window.decorView.systemUiVisibility = baseUiFlags
         buildInterface()
         configureWebView()
         if (savedInstanceState != null) webView.restoreState(savedInstanceState) else loadHome()
     }
 
-    private fun glassPill(tint: Int = Color.argb(56, 30, 32, 42)): BlurView =
-        BlurView(this).apply {
-            background = LiquidGlassDrawable(this@MainActivity, tint)
+    // ---------------------------------------------------------------------------------------
+    // Glass building blocks
+    // ---------------------------------------------------------------------------------------
+
+    /** Blurred glass pill that samples the webpage behind it (used over page content). */
+    private fun glassBlur(tint: Int = Color.argb(56, 30, 32, 42), cornerDp: Float = -1f): GlassBlurView =
+        GlassBlurView(this, if (cornerDp >= 0f) dp(cornerDp.toInt()).toFloat() else -1f).apply {
+            background = LiquidGlassDrawable(this@MainActivity, tint, cornerDp)
             clipToOutline = true
             elevation = dp(10).toFloat()
         }
 
+    /** Flat glass pill (no backdrop blur) used on the solid header bar and in overlays. */
+    private fun glassFlat(themed: Boolean = true, cornerDp: Float = -1f, tint: Int = Color.argb(40, 255, 255, 255)): FrameLayout {
+        val drawable = LiquidGlassDrawable(this, tint, cornerDp)
+        if (themed) headerGlass.add(drawable)
+        return FrameLayout(this).apply {
+            background = drawable
+            clipToOutline = true
+        }
+    }
+
+    private fun bindBlur(pill: BlurView, radius: Float = 10f) {
+        pill.setupWith(blurTarget)
+            .setFrameClearDrawable(rootView.background)
+            .setBlurRadius(radius)
+            .setOverlayColor(Color.argb(18, 35, 37, 46))
+    }
+
+    private fun addSquish(v: View) {
+        v.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    view.animate().scaleX(0.84f).scaleY(0.84f).setDuration(120)
+                        .setInterpolator(DecelerateInterpolator()).start()
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    view.animate().scaleX(1f).scaleY(1f).setDuration(460)
+                        .setInterpolator(OvershootInterpolator(3.2f)).start()
+                }
+            }
+            false
+        }
+    }
+
+    private fun tick() {
+        window.decorView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+    }
+
     private fun buildInterface() {
         val root = FrameLayout(this).apply { setBackgroundColor(ink) }
+        rootView = root
 
-        // BlurTarget records the webpage once through BlurView's hardware RenderNode pipeline.
+        // The page. Content starts below the header so nothing collides with it.
         blurTarget = BlurTarget(this)
         webView = WebView(this).apply {
             setBackgroundColor(Color.WHITE)
@@ -121,41 +200,52 @@ class MainActivity : Activity() {
         blurTarget.addView(webView, FrameLayout.LayoutParams(-1, -1))
         root.addView(blurTarget, FrameLayout.LayoutParams(-1, -1))
 
-        // Soft progressive blur behind the status bar and header.
-        addFadeBlur(root, Gravity.TOP, 96, 1)
+        // ---- Header: solid bar tinted from the page, with glass controls ----
+        headerBg = View(this).apply { setBackgroundColor(headerColor) }
+        root.addView(headerBg, FrameLayout.LayoutParams(-1, dp(58), Gravity.TOP))
 
-        // ---- Header: glass mark, centered title capsule, glass tabs button (no wordmark) ----
-        header = FrameLayout(this).apply {
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-        }
-        val markBlur = glassPill()
+        header = FrameLayout(this).apply { setPadding(dp(14), dp(8), dp(14), dp(8)) }
+
+        val markPill = glassFlat()
         val mark = ImageView(this).apply {
             setImageResource(R.drawable.ic_prism_mark)
             scaleType = ImageView.ScaleType.FIT_CENTER
             setPadding(dp(10), dp(9), dp(10), dp(9))
         }
-        markBlur.addView(mark, FrameLayout.LayoutParams(-1, -1))
-        header.addView(markBlur, FrameLayout.LayoutParams(dp(42), dp(42), Gravity.START or Gravity.CENTER_VERTICAL))
+        markPill.addView(mark, FrameLayout.LayoutParams(-1, -1))
+        markPill.isClickable = true
+        markPill.setOnClickListener { goHome() }
+        addSquish(markPill)
+        header.addView(markPill, FrameLayout.LayoutParams(dp(42), dp(42), Gravity.START or Gravity.CENTER_VERTICAL))
 
-        val titleBlur = glassPill()
+        val titlePill = glassFlat()
         headerTitle = TextView(this).apply {
             text = "Start Page"
             textSize = 14f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             setSingleLine(true)
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            maxWidth = dp(210)
-            setPadding(dp(20), 0, dp(20), 0)
-            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = dp(150)
+            setPadding(dp(14), 0, dp(14), 0)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         }
-        titleBlur.addView(headerTitle, FrameLayout.LayoutParams(-2, -1, Gravity.CENTER))
-        header.addView(titleBlur, FrameLayout.LayoutParams(-2, dp(38), Gravity.CENTER))
+        titlePill.addView(headerTitle, FrameLayout.LayoutParams(-2, -1, Gravity.CENTER))
+        header.addView(titlePill, FrameLayout.LayoutParams(-2, dp(38), Gravity.CENTER))
 
-        val tabsBlur = glassPill()
-        val tabsButton = makeIconButton("tabs", Color.TRANSPARENT) { showTabs() }
-        tabsBlur.addView(tabsButton, FrameLayout.LayoutParams(-1, -1))
-        header.addView(tabsBlur, FrameLayout.LayoutParams(dp(42), dp(42), Gravity.END or Gravity.CENTER_VERTICAL))
+        val menuPill = glassFlat()
+        val menuButton = makeIconButton("more", Color.TRANSPARENT) { showMenu() }
+        headerIcons.add(menuButton)
+        menuPill.addView(menuButton, FrameLayout.LayoutParams(-1, -1))
+        header.addView(menuPill, FrameLayout.LayoutParams(dp(42), dp(42), Gravity.END or Gravity.CENTER_VERTICAL).apply {
+            rightMargin = dp(50)
+        })
+
+        val tabsPill = glassFlat()
+        val tabsButton = makeIconButton("tabs", Color.TRANSPARENT) { showTabOverview() }
+        headerIcons.add(tabsButton)
+        tabsPill.addView(tabsButton, FrameLayout.LayoutParams(-1, -1))
+        header.addView(tabsPill, FrameLayout.LayoutParams(dp(42), dp(42), Gravity.END or Gravity.CENTER_VERTICAL))
         root.addView(header, FrameLayout.LayoutParams(-1, dp(58), Gravity.TOP))
 
         progressTrack = View(this).apply { setBackgroundColor(Color.TRANSPARENT) }
@@ -166,15 +256,25 @@ class MainActivity : Activity() {
         progressHost = FrameLayout(this)
         progressHost.addView(progressTrack, FrameLayout.LayoutParams(-1, dp(2)))
         progressHost.addView(progressFill, FrameLayout.LayoutParams(0, dp(2)))
-        val progressParams = FrameLayout.LayoutParams(-1, dp(2), Gravity.TOP).apply {
+        root.addView(progressHost, FrameLayout.LayoutParams(-1, dp(2), Gravity.TOP).apply {
             topMargin = dp(58)
-        }
-        root.addView(progressHost, progressParams)
+        })
 
-        // ---- Liquid-glass floating toolbar: navigation, address, reload morph in and out ----
-        navBlur = glassPill()
-        toolbarBlur = glassPill()
-        reloadBlur = glassPill()
+        // ---- Pull to refresh blob ----
+        pullBlob = glassFlat()
+        pullIcon = IconButtonView(this, "reload")
+        headerIcons.add(pullIcon)
+        pullBlob.addView(pullIcon, FrameLayout.LayoutParams(-1, -1))
+        pullBlob.alpha = 0f
+        root.addView(pullBlob, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+
+        // ---- Floating liquid-glass toolbar ----
+        val navPill = glassBlur()
+        val addressPill = glassBlur()
+        val reloadPill = glassBlur()
+        navBlur = navPill
+        toolbarBlur = addressPill
+        reloadBlur = reloadPill
 
         val navGroup = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -189,7 +289,7 @@ class MainActivity : Activity() {
         }
         navGroup.addView(backButton, LinearLayout.LayoutParams(dp(38), dp(42)))
         navGroup.addView(forwardButton, LinearLayout.LayoutParams(dp(34), dp(42)))
-        navBlur.addView(navGroup, FrameLayout.LayoutParams(dp(80), -1, Gravity.CENTER))
+        navPill.addView(navGroup, FrameLayout.LayoutParams(dp(80), -1, Gravity.CENTER))
 
         val addressGroup = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -218,23 +318,28 @@ class MainActivity : Activity() {
             setOnFocusChangeListener { _, hasFocus -> onAddressFocusChanged(hasFocus) }
         }
         bookmarkButton = makeIconButton("bookmark", Color.TRANSPARENT) { saveBookmark() }
+        bookmarkButton.setOnLongClickListener { showBookmarksSheet(); true }
         addressGroup.addView(addressBar, LinearLayout.LayoutParams(0, dp(42), 1f))
         addressGroup.addView(bookmarkButton, LinearLayout.LayoutParams(dp(38), dp(42)))
-        toolbarBlur.addView(addressGroup, FrameLayout.LayoutParams(-1, -1))
+        addressPill.addView(addressGroup, FrameLayout.LayoutParams(-1, -1))
+
+        // Swipe the address pill left / right to switch tabs (Safari style).
+        addressPill.swipeEnabled = { !addressBar.hasFocus() && barState != Bar.EDITING }
+        addressPill.onSwipe = { dir -> swipeTab(dir) }
 
         val reload = makeIconButton("reload", Color.TRANSPARENT) { webView.reload() }
-        reloadBlur.addView(reload, FrameLayout.LayoutParams(dp(54), -1, Gravity.CENTER))
+        reloadPill.addView(reload, FrameLayout.LayoutParams(dp(54), -1, Gravity.CENTER))
 
         toolbar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        toolbar.addView(navBlur, LinearLayout.LayoutParams(dp(80), dp(54)))
-        toolbar.addView(toolbarBlur, LinearLayout.LayoutParams(0, dp(54), 1f).apply {
+        toolbar.addView(navPill, LinearLayout.LayoutParams(dp(80), dp(54)))
+        toolbar.addView(addressPill, LinearLayout.LayoutParams(0, dp(54), 1f).apply {
             leftMargin = dp(8)
             rightMargin = dp(8)
         })
-        toolbar.addView(reloadBlur, LinearLayout.LayoutParams(dp(54), dp(54)))
+        toolbar.addView(reloadPill, LinearLayout.LayoutParams(dp(54), dp(54)))
 
         toolbarParams = FrameLayout.LayoutParams(-1, dp(58), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
             leftMargin = dp(14)
@@ -245,37 +350,93 @@ class MainActivity : Activity() {
 
         setContentView(root)
 
-        fadeBlurLayers.forEach { blur ->
-            blur.setupWith(blurTarget)
-                .setFrameClearDrawable(root.background)
-                .setBlurRadius(6f)
-                .setOverlayColor(Color.TRANSPARENT)
-        }
+        listOf(navPill, addressPill, reloadPill).forEach { bindBlur(it) }
 
-        listOf(markBlur, titleBlur, tabsBlur, navBlur, toolbarBlur, reloadBlur).forEach { pill ->
-            pill.setupWith(blurTarget)
-                .setFrameClearDrawable(root.background)
-                .setBlurRadius(10f)
-                .setOverlayColor(Color.argb(18, 35, 37, 46))
-        }
-
-        // Extend the fades behind system bars while keeping controls clear of them.
         root.setOnApplyWindowInsetsListener { _, insets ->
-            val statusInset = insets.systemWindowInsetTop
-            val navInset = insets.systemWindowInsetBottom
-            (header.layoutParams as FrameLayout.LayoutParams).apply {
-                topMargin = statusInset
-            }.also { header.layoutParams = it }
-            (progressHost.layoutParams as FrameLayout.LayoutParams).apply {
-                topMargin = statusInset + dp(58)
-            }.also { progressHost.layoutParams = it }
-            toolbarParams.bottomMargin = navInset + dp(14)
+            statusInsetPx = insets.systemWindowInsetTop
+            navInsetPx = insets.systemWindowInsetBottom
+            val headerBottom = statusInsetPx + dp(58)
+
+            (headerBg.layoutParams as FrameLayout.LayoutParams).also { it.height = headerBottom }
+                .let { headerBg.layoutParams = it }
+            (header.layoutParams as FrameLayout.LayoutParams).also { it.topMargin = statusInsetPx }
+                .let { header.layoutParams = it }
+            (blurTarget.layoutParams as FrameLayout.LayoutParams).also { it.topMargin = headerBottom }
+                .let { blurTarget.layoutParams = it }
+            (progressHost.layoutParams as FrameLayout.LayoutParams).also { it.topMargin = headerBottom }
+                .let { progressHost.layoutParams = it }
+            (pullBlob.layoutParams as FrameLayout.LayoutParams).also { it.topMargin = headerBottom + dp(8) }
+                .let { pullBlob.layoutParams = it }
+            pullBlob.translationY = -dp(46).toFloat()
+
+            toolbarParams.bottomMargin = navInsetPx + dp(14)
             toolbar.layoutParams = toolbarParams
             insets
         }
         root.requestApplyInsets()
+        applyHeaderTheme(headerColor)
         applyMorph(0f, 0f)
         updateNavigationButtons()
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Adaptive header tint (samples the top edge of the page)
+    // ---------------------------------------------------------------------------------------
+
+    private fun applyHeaderTheme(bg: Int) {
+        val lum = (0.299f * Color.red(bg) + 0.587f * Color.green(bg) + 0.114f * Color.blue(bg)) / 255f
+        val dark = lum < 0.55f
+        val inkColor = if (dark) Color.WHITE else Color.rgb(28, 28, 32)
+        headerTitle.setTextColor(inkColor)
+        headerIcons.forEach { (it as IconButtonView).setInkColor(inkColor) }
+        headerGlass.forEach {
+            it.setTintColor(if (dark) Color.argb(40, 255, 255, 255) else Color.argb(30, 0, 0, 0))
+        }
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility =
+            baseUiFlags or (if (dark) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR)
+    }
+
+    private fun animateHeaderTo(target: Int) {
+        if (target == headerColor) return
+        applyHeaderTheme(target)
+        headerAnim?.cancel()
+        headerAnim = ValueAnimator.ofArgb(headerColor, target).apply {
+            duration = 380
+            addUpdateListener {
+                val c = it.animatedValue as Int
+                headerColor = c
+                headerBg.setBackgroundColor(c)
+            }
+            start()
+        }
+    }
+
+    private fun sampleTopColor() {
+        if (!::webView.isInitialized || webView.width <= 0 || Build.VERSION.SDK_INT < 26) return
+        val loc = IntArray(2)
+        webView.getLocationInWindow(loc)
+        val rect = Rect(loc[0], loc[1], loc[0] + webView.width, loc[1] + dp(8))
+        val bmp = Bitmap.createBitmap(24, 3, Bitmap.Config.ARGB_8888)
+        try {
+            PixelCopy.request(window, rect, bmp, PixelCopy.OnPixelCopyFinishedListener { result ->
+                if (result != PixelCopy.SUCCESS) return@OnPixelCopyFinishedListener
+                var r = 0
+                var g = 0
+                var b = 0
+                for (x in 0 until bmp.width) {
+                    for (y in 0 until bmp.height) {
+                        val p = bmp.getPixel(x, y)
+                        r += Color.red(p)
+                        g += Color.green(p)
+                        b += Color.blue(p)
+                    }
+                }
+                val n = bmp.width * bmp.height
+                animateHeaderTo(Color.rgb(r / n, g / n, b / n))
+            }, Handler(Looper.getMainLooper()))
+        } catch (_: Exception) {
+        }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -284,6 +445,7 @@ class MainActivity : Activity() {
 
     private fun setBarState(state: Bar) {
         if (state == barState) return
+        if (state != Bar.EDITING && barState != Bar.EDITING) tick()
         barState = state
         val fromSide = sideProgress
         val fromShrink = shrinkProgress
@@ -375,6 +537,77 @@ class MainActivity : Activity() {
     }
 
     // ---------------------------------------------------------------------------------------
+    // Pull to refresh: a glass blob stretches down and snaps back
+    // ---------------------------------------------------------------------------------------
+
+    private fun handlePullTouch(event: MotionEvent) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                pullStartY = if (webView.scrollY == 0) event.rawY else -1f
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (pullStartY >= 0f) {
+                    val dy = event.rawY - pullStartY
+                    if (dy > dp(8)) updatePull(dy)
+                    else if (dy < -dp(4)) pullStartY = -1f
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (pulling) releasePull()
+                pullStartY = -1f
+            }
+        }
+    }
+
+    private fun updatePull(dy: Float) {
+        if (!pulling) {
+            pullBlob.animate().cancel()
+            pullIcon.animate().cancel()
+        }
+        pulling = true
+        val p = (dy * 0.5f / dp(90)).coerceIn(0f, 1.3f)
+        pullProgress = p
+        pullBlob.alpha = (p * 1.6f).coerceIn(0f, 1f)
+        pullBlob.translationY = -dp(46) + p * dp(96)
+        pullBlob.scaleY = 1f + 0.28f * p
+        pullBlob.scaleX = 1f - 0.1f * p
+        pullIcon.rotation = p * 260f
+    }
+
+    private fun releasePull() {
+        pulling = false
+        val trigger = pullProgress >= 0.85f
+        pullProgress = 0f
+        if (trigger) {
+            tick()
+            webView.reload()
+            pullIcon.animate().rotationBy(540f).setDuration(700).start()
+            pullBlob.animate()
+                .translationY(dp(50).toFloat())
+                .scaleX(1f).scaleY(1f)
+                .setStartDelay(0)
+                .setDuration(260)
+                .setInterpolator(OvershootInterpolator(2.5f))
+                .withEndAction { retractPull(700) }
+                .start()
+        } else {
+            retractPull(0)
+        }
+    }
+
+    private fun retractPull(delay: Long) {
+        pullBlob.animate()
+            .alpha(0f)
+            .translationY(-dp(46).toFloat())
+            .scaleX(1f).scaleY(1f)
+            .setStartDelay(delay)
+            .setDuration(380)
+            .setInterpolator(OvershootInterpolator(1.6f))
+            .withEndAction { pullIcon.rotation = 0f; pullBlob.animate().setStartDelay(0) }
+            .start()
+    }
+
+    // ---------------------------------------------------------------------------------------
     // Address + header text
     // ---------------------------------------------------------------------------------------
 
@@ -414,25 +647,6 @@ class MainActivity : Activity() {
             .start()
     }
 
-    private fun addFadeBlur(
-        root: FrameLayout,
-        gravity: Int,
-        totalHeightDp: Int,
-        stripCount: Int
-    ) {
-        // A single full-width BlurView avoids the visible horizontal bands caused by strips.
-        val blur = FadeBlurView(this).apply {
-            setBackgroundColor(Color.TRANSPARENT)
-            isClickable = false
-            isFocusable = false
-        }
-        root.addView(
-            blur,
-            FrameLayout.LayoutParams(-1, dp(totalHeightDp), gravity)
-        )
-        fadeBlurLayers.add(blur)
-    }
-
     private fun configureWebView() {
         webView.settings.apply {
             javaScriptEnabled = true
@@ -448,6 +662,10 @@ class MainActivity : Activity() {
         CookieManager.getInstance().setAcceptCookie(true)
         webView.setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
             onWebScrolled(scrollY, oldScrollY)
+        }
+        webView.setOnTouchListener { _, event ->
+            handlePullTouch(event)
+            false
         }
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -472,9 +690,12 @@ class MainActivity : Activity() {
                 progressFill.visibility = View.GONE
                 updateNavigationButtons()
                 if (url != null && !url.startsWith("https://prism.local/")) {
-                    tabs[currentTab] = url
+                    tabs[currentTab].url = url
+                    tabs[currentTab].title = view?.title
                     prefs.edit().putString("last_page", url).apply()
                 }
+                webView.postDelayed({ sampleTopColor() }, 450)
+                webView.postDelayed({ sampleTopColor() }, 1600)
             }
         }
         webView.webChromeClient = object : WebChromeClient() {
@@ -518,6 +739,12 @@ class MainActivity : Activity() {
             .hideSoftInputFromWindow(addressBar.windowToken, 0)
     }
 
+    private fun goHome() {
+        tabs[currentTab].url = null
+        tabs[currentTab].title = null
+        loadHome()
+    }
+
     private fun loadHome() {
         currentUrl = ""
         updateAddressText()
@@ -532,7 +759,7 @@ class MainActivity : Activity() {
             *{box-sizing:border-box}html,body{margin:0;min-height:100%;font-family:'DM Sans',sans-serif;color:#fff}
             body{min-height:100vh;background:#11131b;background-size:cover;background-position:center;background-attachment:fixed;transition:background-image .35s ease}
             body:before{content:'';position:fixed;inset:0;background:linear-gradient(180deg,rgba(8,10,17,.34),rgba(8,10,17,.56) 42%,rgba(8,10,17,.88));z-index:0}
-            .page{position:relative;z-index:1;max-width:680px;margin:auto;padding:15vh 25px 44px}
+            .page{position:relative;z-index:1;max-width:680px;margin:auto;padding:9vh 25px 44px}
             .topline{display:flex;align-items:center;justify-content:flex-start;margin-bottom:34px}
             .date{font-size:12px;color:#ffffffb8;letter-spacing:.4px}
             .greeting{font:600 clamp(27px,7vw,39px) 'Space Grotesk',sans-serif;letter-spacing:-1.3px;margin:0 0 7px}
@@ -586,29 +813,301 @@ class MainActivity : Activity() {
         """.trimIndent()
         webView.loadDataWithBaseURL("https://prism.local/", html, "text/html", "UTF-8", null)
     }
-    private fun showTabs() {
-        val labels = mutableListOf("＋  New tab", "Desktop site: " + if (desktopMode) "On ✓" else "Off")
-        tabs.forEachIndexed { index, url ->
-            val title = if (url.isNullOrBlank()) "Start page" else Uri.parse(url).host ?: url
-            labels.add((if (index == currentTab) "● " else "") + (index + 1) + ". " + title)
+
+    // ---------------------------------------------------------------------------------------
+    // Tabs: model, swipe switching, and the card-grid overview
+    // ---------------------------------------------------------------------------------------
+
+    private fun openNewTab() {
+        tabs.add(TabInfo())
+        currentTab = tabs.lastIndex
+        loadHome()
+    }
+
+    private fun switchToTab(index: Int) {
+        if (index !in tabs.indices) return
+        currentTab = index
+        val url = tabs[index].url
+        if (url.isNullOrBlank()) loadHome() else webView.loadUrl(url)
+    }
+
+    private fun closeTab(index: Int) {
+        if (tabs.size <= 1) {
+            tabs[0] = TabInfo()
+            currentTab = 0
+            loadHome()
+            return
         }
-        AlertDialog.Builder(this).setTitle("Tabs · ${tabs.size}")
-            .setItems(labels.toTypedArray()) { _, which ->
-                when (which) {
-                    0 -> { tabs.add(null); currentTab = tabs.lastIndex; loadHome() }
-                    1 -> toggleDesktopMode()
-                    else -> {
-                        currentTab = which - 2
-                        val url = tabs[currentTab]
-                        if (url.isNullOrBlank()) loadHome() else webView.loadUrl(url)
+        val wasCurrent = index == currentTab
+        tabs.removeAt(index)
+        if (index < currentTab) currentTab-- else if (wasCurrent) currentTab = currentTab.coerceAtMost(tabs.lastIndex)
+        if (wasCurrent) {
+            val url = tabs[currentTab].url
+            if (url.isNullOrBlank()) loadHome() else webView.loadUrl(url)
+        }
+    }
+
+    private fun swipeTab(dir: Int) {
+        val target = currentTab + dir
+        if (target < 0) return
+        tick()
+        if (target >= tabs.size) openNewTab() else switchToTab(target)
+    }
+
+    private fun captureThumbnail(done: () -> Unit) {
+        val w = webView.width
+        val h = webView.height
+        if (w <= 0 || h <= 0 || Build.VERSION.SDK_INT < 26) {
+            done()
+            return
+        }
+        val index = currentTab
+        val bmp = Bitmap.createBitmap(360, (360f * h / w).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+        val loc = IntArray(2)
+        webView.getLocationInWindow(loc)
+        val rect = Rect(loc[0], loc[1], loc[0] + w, loc[1] + h)
+        try {
+            PixelCopy.request(window, rect, bmp, PixelCopy.OnPixelCopyFinishedListener { result ->
+                if (result == PixelCopy.SUCCESS && index in tabs.indices) tabs[index].thumb = bmp
+                done()
+            }, Handler(Looper.getMainLooper()))
+        } catch (_: Exception) {
+            done()
+        }
+    }
+
+    private fun showTabOverview() {
+        if (activeDismiss != null) dismissOverlay()
+        tick()
+        captureThumbnail { buildTabOverview() }
+    }
+
+    private fun buildTabOverview() {
+        if (activeDismiss != null) return
+        val panel = FrameLayout(this).apply {
+            setBackgroundColor(Color.argb(246, 12, 13, 18))
+            isClickable = true
+        }
+        val title = TextView(this).apply {
+            textSize = 20f
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        }
+        val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false }
+        val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(grid, FrameLayout.LayoutParams(-1, -2))
+        panel.addView(scroll, FrameLayout.LayoutParams(-1, -1).apply {
+            topMargin = statusInsetPx + dp(56)
+            bottomMargin = navInsetPx + dp(100)
+        })
+        panel.addView(title, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
+            topMargin = statusInsetPx + dp(16)
+            leftMargin = dp(20)
+        })
+
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val plusPill = glassFlat(themed = false)
+        plusPill.addView(TextView(this).apply {
+            text = "+"
+            textSize = 30f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+        }, FrameLayout.LayoutParams(-1, -1))
+        plusPill.isClickable = true
+        plusPill.setOnClickListener { dismissOverlay(); openNewTab() }
+        addSquish(plusPill)
+        val donePill = glassFlat(themed = false)
+        donePill.addView(TextView(this).apply {
+            text = "Done"
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, FrameLayout.LayoutParams(-1, -1))
+        donePill.isClickable = true
+        donePill.setOnClickListener { dismissOverlay() }
+        addSquish(donePill)
+        bar.addView(plusPill, LinearLayout.LayoutParams(dp(56), dp(56)))
+        bar.addView(donePill, LinearLayout.LayoutParams(dp(110), dp(56)).apply { leftMargin = dp(14) })
+        panel.addView(bar, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+            bottomMargin = navInsetPx + dp(24)
+        })
+
+        fun populate(animate: Boolean) {
+            grid.removeAllViews()
+            title.text = "Tabs · " + tabs.size
+            val side = dp(16)
+            val gap = dp(12)
+            val cardW = (resources.displayMetrics.widthPixels - side * 2 - gap) / 2
+            val ratio = if (webView.width > 0) webView.height.toFloat() / webView.width else 1.7f
+            val thumbH = (cardW * ratio * 0.8f).toInt().coerceAtMost(dp(300))
+            var currentRow: LinearLayout? = null
+            tabs.forEachIndexed { i, info ->
+                if (i % 2 == 0) {
+                    currentRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        setPadding(side, 0, side, gap)
                     }
+                    grid.addView(currentRow)
+                }
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = LiquidGlassDrawable(
+                        this@MainActivity,
+                        if (i == currentTab) Color.argb(90, 190, 174, 255) else Color.argb(40, 255, 255, 255),
+                        22f
+                    )
+                    clipToOutline = true
+                    setPadding(dp(8), dp(6), dp(8), dp(8))
+                }
+                val top = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                top.addView(TextView(this).apply {
+                    text = if (info.url.isNullOrBlank()) "Start Page" else displayHost(info.url ?: "")
+                    textSize = 12f
+                    setTextColor(Color.WHITE)
+                    setSingleLine(true)
+                    ellipsize = TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+                top.addView(TextView(this).apply {
+                    text = "\u2715"
+                    textSize = 14f
+                    setTextColor(Color.WHITE)
+                    setPadding(dp(10), dp(6), dp(4), dp(6))
+                    isClickable = true
+                    setOnClickListener { closeTab(i); populate(false) }
+                })
+                card.addView(top)
+                val thumb = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = rounded(Color.rgb(30, 32, 40), 14)
+                    clipToOutline = true
+                    if (info.thumb != null) setImageBitmap(info.thumb)
+                }
+                card.addView(thumb, LinearLayout.LayoutParams(-1, thumbH))
+                card.isClickable = true
+                card.setOnClickListener {
+                    dismissOverlay()
+                    if (i != currentTab) switchToTab(i)
+                }
+                addSquish(card)
+                currentRow!!.addView(card, LinearLayout.LayoutParams(cardW, -2).apply {
+                    rightMargin = if (i % 2 == 0) gap else 0
+                })
+                if (animate) {
+                    card.alpha = 0f
+                    card.scaleX = 0.85f
+                    card.scaleY = 0.85f
+                    card.translationY = dp(24).toFloat()
+                    card.animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
+                        .setStartDelay(i * 45L)
+                        .setDuration(460)
+                        .setInterpolator(OvershootInterpolator(1.1f))
+                        .start()
                 }
             }
-            .setNeutralButton("Close current tab") { _, _ ->
-                if (tabs.size > 1) { tabs.removeAt(currentTab); currentTab = (currentTab - 1).coerceAtLeast(0) }
-                else tabs[0] = null
-                val url = tabs[currentTab]; if (url.isNullOrBlank()) loadHome() else webView.loadUrl(url)
-            }.setNegativeButton("Done", null).show()
+        }
+        populate(true)
+
+        rootView.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        panel.alpha = 0f
+        panel.scaleX = 1.08f
+        panel.scaleY = 1.08f
+        panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(340)
+            .setInterpolator(DecelerateInterpolator()).start()
+        activeDismiss = {
+            activeDismiss = null
+            panel.animate().alpha(0f).scaleX(1.06f).scaleY(1.06f).setDuration(220)
+                .withEndAction { rootView.removeView(panel) }.start()
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Menu popup (morphs out of the header button)
+    // ---------------------------------------------------------------------------------------
+
+    private fun dismissOverlay() {
+        activeDismiss?.invoke()
+    }
+
+    private fun showMenu() {
+        if (activeDismiss != null) {
+            dismissOverlay()
+            return
+        }
+        tick()
+        val scrim = View(this).apply {
+            isClickable = true
+            setOnClickListener { dismissOverlay() }
+        }
+        rootView.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+
+        val popup = glassBlur(Color.argb(150, 24, 26, 34), 24f)
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        val items = listOf<Pair<String, () -> Unit>>(
+            Pair("New tab") { openNewTab() },
+            Pair("Add bookmark") { saveBookmark() },
+            Pair("Bookmarks") { showBookmarksSheet() },
+            Pair("Desktop site: " + if (desktopMode) "On" else "Off") { toggleDesktopMode() },
+            Pair("Share page") { sharePage() },
+            Pair("Reload") { webView.reload() }
+        )
+        items.forEach { (label, action) ->
+            list.addView(TextView(this).apply {
+                text = label
+                textSize = 16f
+                setTextColor(Color.WHITE)
+                setPadding(dp(20), dp(13), dp(20), dp(13))
+                isClickable = true
+                setOnClickListener {
+                    dismissOverlay()
+                    postDelayed({ action() }, 160)
+                }
+                addSquish(this)
+            })
+        }
+        popup.addView(list, FrameLayout.LayoutParams(-1, -2))
+        rootView.addView(popup, FrameLayout.LayoutParams(dp(230), -2, Gravity.TOP or Gravity.END).apply {
+            topMargin = statusInsetPx + dp(58) + dp(6)
+            rightMargin = dp(14)
+        })
+        bindBlur(popup, 14f)
+
+        popup.pivotX = dp(159).toFloat()
+        popup.pivotY = 0f
+        popup.scaleX = 0.3f
+        popup.scaleY = 0.3f
+        popup.alpha = 0f
+        popup.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(420)
+            .setInterpolator(OvershootInterpolator(1.1f)).start()
+
+        activeDismiss = {
+            activeDismiss = null
+            rootView.removeView(scrim)
+            popup.animate().scaleX(0.6f).scaleY(0.6f).alpha(0f).setDuration(180)
+                .withEndAction { rootView.removeView(popup) }.start()
+        }
+    }
+
+    private fun sharePage() {
+        val u = webView.url
+        if (!u.isNullOrBlank() && !u.startsWith("https://prism.local/")) {
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, u)
+            }
+            startActivity(Intent.createChooser(send, "Share page"))
+        } else {
+            Toast.makeText(this, "Nothing to share yet", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun toggleDesktopMode() {
@@ -620,27 +1119,158 @@ class MainActivity : Activity() {
             loadWithOverviewMode = desktopMode
         }
         Toast.makeText(this, if (desktopMode) "Desktop site enabled" else "Mobile site enabled", Toast.LENGTH_SHORT).show()
-        val currentUrl = webView.url
-        if (currentUrl.isNullOrBlank() || currentUrl.startsWith("https://prism.local/")) loadHome()
+        val u = webView.url
+        if (u.isNullOrBlank() || u.startsWith("https://prism.local/")) loadHome()
         else webView.reload()
     }
 
-    private fun showBookmarks() {
-        val saved = prefs.getStringSet("bookmarks", emptySet())?.toList()?.sorted() ?: emptyList()
-        if (saved.isEmpty()) { Toast.makeText(this, "No bookmarks yet", Toast.LENGTH_SHORT).show(); return }
-        AlertDialog.Builder(this).setTitle("Bookmarks")
-            .setItems(saved.map { it.substringBefore("|") }.toTypedArray()) { _, which -> navigate(saved[which].substringAfter("|", "")) }
-            .setNegativeButton("Close", null).show()
+    // ---------------------------------------------------------------------------------------
+    // Bookmarks: save + glass bottom sheet
+    // ---------------------------------------------------------------------------------------
+
+    private fun loadBookmarks(): List<String> =
+        prefs.getStringSet("bookmarks", emptySet())?.toList()?.sorted() ?: emptyList()
+
+    private fun removeBookmark(entry: String) {
+        val saved = prefs.getStringSet("bookmarks", emptySet())?.toMutableSet() ?: mutableSetOf()
+        saved.remove(entry)
+        prefs.edit().putStringSet("bookmarks", saved).apply()
     }
 
     private fun saveBookmark() {
         val url = webView.url ?: return
+        if (url.startsWith("https://prism.local/")) {
+            Toast.makeText(this, "Open a page first", Toast.LENGTH_SHORT).show()
+            return
+        }
         val title = webView.title?.takeIf { it.isNotBlank() } ?: url
         val saved = prefs.getStringSet("bookmarks", emptySet())?.toMutableSet() ?: mutableSetOf()
         saved.add(title + "|" + url)
         prefs.edit().putStringSet("bookmarks", saved).apply()
+        tick()
         Toast.makeText(this, "Bookmark saved", Toast.LENGTH_SHORT).show()
-        showBookmarks()
+    }
+
+    private fun showBookmarksSheet() {
+        dismissOverlay()
+        tick()
+        val scrim = FrameLayout(this).apply {
+            setBackgroundColor(Color.argb(110, 0, 0, 0))
+            isClickable = true
+            alpha = 0f
+            setOnClickListener { dismissOverlay() }
+        }
+        rootView.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+
+        val maxH = (resources.displayMetrics.heightPixels * 0.62f).toInt()
+        val sheet = glassBlur(Color.argb(150, 24, 26, 34), 30f)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(16), dp(18), dp(12))
+        }
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        head.addView(TextView(this).apply {
+            text = "Bookmarks"
+            textSize = 20f
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        head.addView(TextView(this).apply {
+            text = "Done"
+            textSize = 16f
+            setTextColor(accent)
+            setPadding(dp(12), dp(8), dp(4), dp(8))
+            isClickable = true
+            setOnClickListener { dismissOverlay() }
+        })
+        val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(listBox)
+        }
+        content.addView(head)
+        content.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        sheet.addView(content, FrameLayout.LayoutParams(-1, -1))
+        rootView.addView(sheet, FrameLayout.LayoutParams(-1, maxH, Gravity.BOTTOM).apply {
+            leftMargin = dp(10)
+            rightMargin = dp(10)
+            bottomMargin = navInsetPx + dp(10)
+        })
+        bindBlur(sheet, 14f)
+
+        fun render() {
+            listBox.removeAllViews()
+            val items = loadBookmarks()
+            if (items.isEmpty()) {
+                listBox.addView(TextView(this).apply {
+                    text = "No bookmarks yet"
+                    textSize = 15f
+                    setTextColor(muted)
+                    setPadding(0, dp(24), 0, 0)
+                })
+                return
+            }
+            items.forEach { entry ->
+                val title = entry.substringBefore("|")
+                val url = entry.substringAfter("|", "")
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(10), 0, dp(10))
+                    isClickable = true
+                }
+                val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                col.addView(TextView(this).apply {
+                    text = title
+                    textSize = 15f
+                    setTextColor(Color.WHITE)
+                    setSingleLine(true)
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                col.addView(TextView(this).apply {
+                    text = displayHost(url)
+                    textSize = 12f
+                    setTextColor(muted)
+                    setSingleLine(true)
+                })
+                val del = TextView(this).apply {
+                    text = "\u2715"
+                    textSize = 15f
+                    setTextColor(muted)
+                    setPadding(dp(14), dp(6), dp(4), dp(6))
+                    isClickable = true
+                    setOnClickListener { removeBookmark(entry); render() }
+                }
+                row.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
+                row.addView(del)
+                row.setOnClickListener {
+                    dismissOverlay()
+                    navigate(url)
+                }
+                listBox.addView(row)
+            }
+        }
+        render()
+
+        val offscreen = (maxH + dp(60)).toFloat()
+        sheet.translationY = offscreen
+        sheet.animate().translationY(0f).setDuration(480)
+            .setInterpolator(OvershootInterpolator(0.9f)).start()
+        scrim.animate().alpha(1f).setDuration(260).start()
+
+        activeDismiss = {
+            activeDismiss = null
+            scrim.animate().alpha(0f).setDuration(240).start()
+            sheet.animate().translationY(offscreen).setDuration(260)
+                .setInterpolator(DecelerateInterpolator())
+                .withEndAction {
+                    rootView.removeView(sheet)
+                    rootView.removeView(scrim)
+                }.start()
+        }
     }
 
     private fun updateNavigationButtons() {
@@ -656,17 +1286,7 @@ class MainActivity : Activity() {
             isFocusable = true
             contentDescription = icon.replaceFirstChar { it.uppercase() }
             setOnClickListener { action() }
-            // Liquid squish: shrink under the finger, spring back with an overshoot.
-            setOnTouchListener { v, event ->
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> v.animate().scaleX(0.8f).scaleY(0.8f)
-                        .setDuration(120).setInterpolator(DecelerateInterpolator()).start()
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.animate().scaleX(1f).scaleY(1f)
-                        .setDuration(460).setInterpolator(OvershootInterpolator(3.2f)).start()
-                }
-                false
-            }
-        }
+        }.also { addSquish(it) }
 
     private fun rounded(color: Int, radius: Int): GradientDrawable =
         GradientDrawable().apply {
@@ -683,11 +1303,16 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (activeDismiss != null) {
+            dismissOverlay()
+            return
+        }
         if (webView.canGoBack()) webView.goBack() else super.onBackPressed()
     }
 
     override fun onDestroy() {
         morphAnimator?.cancel()
+        headerAnim?.cancel()
         if (::webView.isInitialized) {
             webView.stopLoading()
             webView.destroy()
@@ -697,7 +1322,7 @@ class MainActivity : Activity() {
 }
 
 /** Damped spring curve: overshoots the target slightly, then settles. Drives the morph animations. */
-private class SpringInterpolator : Interpolator {
+internal class SpringInterpolator : Interpolator {
     override fun getInterpolation(t: Float): Float {
         if (t >= 1f) return 1f
         return (1.0 - Math.exp(-7.0 * t) * Math.cos(10.0 * t)).toFloat()
@@ -709,7 +1334,7 @@ private class SpringInterpolator : Interpolator {
  * and a diagonal rim light that is bright on the leading corners and dim in the middle.
  * Pill-shaped by default (radius follows the height).
  */
-private class LiquidGlassDrawable(
+internal class LiquidGlassDrawable(
     context: Context,
     tintColor: Int,
     private val cornerDp: Float = -1f
@@ -726,6 +1351,11 @@ private class LiquidGlassDrawable(
     private val sheenRect = RectF()
     private val rimRect = RectF()
     private var radius = 0f
+
+    fun setTintColor(color: Int) {
+        tint.color = color
+        invalidateSelf()
+    }
 
     override fun onBoundsChange(bounds: Rect) {
         val w = bounds.width().toFloat()
@@ -785,32 +1415,95 @@ private class LiquidGlassDrawable(
     override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
 }
 
-private class FadeBlurView(context: Context) : BlurView(context) {
-    private val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+private const val LENS_AGSL = """
+uniform shader content;
+uniform float2 viewSize;
+uniform float cornerR;
+half4 main(float2 fc) {
+    float2 c = viewSize * 0.5;
+    float2 p = fc - c;
+    float2 q = abs(p) - (c - float2(cornerR));
+    float d = length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - cornerR;
+    float t = clamp(-d / 16.0, 0.0, 1.0);
+    float bend = 9.0 * 4.0 * t * (1.0 - t);
+    float2 dir = normalize(-p + float2(0.001));
+    float2 uv = fc + dir * bend;
+    half4 r = content.eval(uv + dir * 1.0);
+    half4 g = content.eval(uv);
+    half4 b = content.eval(uv - dir * 1.0);
+    return half4(r.r, g.g, b.b, g.a);
+}
+"""
+
+/**
+ * BlurView with (a) a horizontal swipe gesture used for switching tabs and
+ * (b) on Android 13+, an AGSL lens that refracts the backdrop near the glass edge.
+ */
+internal class GlassBlurView(context: Context, private val cornerPx: Float = -1f) : BlurView(context) {
+    var onSwipe: ((Int) -> Unit)? = null
+    var swipeEnabled: () -> Boolean = { false }
+    private var lensShader: Any? = null
+    private var downX = 0f
+    private var downY = 0f
+    private var dragging = false
+    private val slop = ViewConfiguration.get(context).scaledTouchSlop
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        updateLens(w, h)
     }
 
-    override fun draw(canvas: Canvas) {
-        if (width == 0 || height == 0) {
-            super.draw(canvas)
-            return
+    private fun updateLens(w: Int, h: Int) {
+        if (!LENS_EFFECT || Build.VERSION.SDK_INT < 33 || w <= 0 || h <= 0) return
+        try {
+            val shader = (lensShader as? RuntimeShader) ?: RuntimeShader(LENS_AGSL).also { lensShader = it }
+            shader.setFloatUniform("viewSize", w.toFloat(), h.toFloat())
+            shader.setFloatUniform("cornerR", if (cornerPx >= 0f) cornerPx else minOf(w, h) / 2f)
+            setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "content"))
+        } catch (_: Throwable) {
         }
-        val checkpoint = canvas.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), null)
-        super.draw(canvas)
-        maskPaint.shader = LinearGradient(
-            0f, 0f, 0f, height.toFloat(),
-            intArrayOf(Color.BLACK, Color.BLACK, Color.TRANSPARENT),
-            floatArrayOf(0f, 0.18f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), maskPaint)
-        maskPaint.shader = null
-        canvas.restoreToCount(checkpoint)
+    }
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        if (onSwipe == null) return super.onInterceptTouchEvent(ev)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = ev.rawX
+                downY = ev.rawY
+                dragging = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = ev.rawX - downX
+                val dy = ev.rawY - downY
+                if (swipeEnabled() && abs(dx) > slop * 2 && abs(dx) > abs(dy) * 1.5f) {
+                    dragging = true
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    return true
+                }
+            }
+        }
+        return super.onInterceptTouchEvent(ev)
+    }
+
+    override fun onTouchEvent(ev: MotionEvent): Boolean {
+        if (!dragging) return super.onTouchEvent(ev)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_MOVE -> translationX = (ev.rawX - downX) * 0.5f
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val dx = ev.rawX - downX
+                dragging = false
+                animate().translationX(0f).setDuration(420)
+                    .setInterpolator(OvershootInterpolator(2f)).start()
+                if (ev.actionMasked == MotionEvent.ACTION_UP && abs(dx) > width * 0.25f) {
+                    onSwipe?.invoke(if (dx < 0) 1 else -1)
+                }
+            }
+        }
+        return true
     }
 }
 
-
-private class IconButtonView(context: Context, private val icon: String) : View(context) {
+internal class IconButtonView(context: Context, private val icon: String) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         style = Paint.Style.STROKE
@@ -820,6 +1513,11 @@ private class IconButtonView(context: Context, private val icon: String) : View(
     }
     private val path = Path()
     private val density = resources.displayMetrics.density
+
+    fun setInkColor(color: Int) {
+        paint.color = color
+        invalidate()
+    }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
@@ -857,6 +1555,13 @@ private class IconButtonView(context: Context, private val icon: String) : View(
             "tabs" -> {
                 canvas.drawRoundRect(RectF(-5.5f, -4.5f, 3.5f, 6f), 2f, 2f, paint)
                 canvas.drawRoundRect(RectF(-2.5f, -6f, 5.5f, 4.5f), 2f, 2f, paint)
+            }
+            "more" -> {
+                paint.style = Paint.Style.FILL
+                canvas.drawCircle(-5f, 0f, 1.3f, paint)
+                canvas.drawCircle(0f, 0f, 1.3f, paint)
+                canvas.drawCircle(5f, 0f, 1.3f, paint)
+                paint.style = Paint.Style.STROKE
             }
         }
         canvas.restoreToCount(save)

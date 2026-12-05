@@ -70,6 +70,11 @@ private const val GLASS_BLUR_RADIUS = 4f
 private val GLASS_TINT = Color.argb(90, 100, 82, 200)
 private val GLASS_TINT_POPUP = Color.argb(170, 44, 36, 92)
 
+/** Soft fade behind the top header and bottom toolbar. Raise alpha to make it darker. */
+private const val TOP_SHADE_ALPHA = 55      // darkening over the header bar
+private const val TOP_FADE_ALPHA = 150      // fade that melts the header into the page
+private const val BOTTOM_FADE_ALPHA = 190   // fade behind the bottom toolbar
+
 class MainActivity : Activity() {
     private enum class Bar { EXPANDED, COMPACT, EDITING }
 
@@ -91,6 +96,9 @@ class MainActivity : Activity() {
     private lateinit var toolbar: LinearLayout
     private lateinit var header: FrameLayout
     private lateinit var headerBg: View
+    private lateinit var headerShade: View
+    private lateinit var topFade: View
+    private lateinit var bottomFade: View
     private lateinit var headerTitle: TextView
     private lateinit var pullBlob: FrameLayout
     private lateinit var pullIcon: View
@@ -173,6 +181,19 @@ class MainActivity : Activity() {
             .setOverlayColor(Color.argb(60, 96, 78, 190))
     }
 
+    /** Vertical black gradient; [fromAlpha] at the top edge, [toAlpha] at the bottom edge. */
+    private fun fadeDrawable(fromAlpha: Int, toAlpha: Int): GradientDrawable {
+        val mid = (fromAlpha + toAlpha) / 2
+        return GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(
+                Color.argb(fromAlpha, 6, 6, 14),
+                Color.argb((mid * 0.55f).toInt(), 6, 6, 14),
+                Color.argb(toAlpha, 6, 6, 14)
+            )
+        )
+    }
+
     private fun addSquish(v: View) {
         v.setOnTouchListener { view, event ->
             when (event.actionMasked) {
@@ -210,6 +231,12 @@ class MainActivity : Activity() {
         // ---- Header: solid bar tinted from the page, with glass controls ----
         headerBg = View(this).apply { setBackgroundColor(headerColor) }
         root.addView(headerBg, FrameLayout.LayoutParams(-1, dp(58), Gravity.TOP))
+
+        // Slightly darkens the header bar, and a soft fade melts its lower edge into the page.
+        headerShade = View(this).apply { setBackgroundColor(Color.argb(TOP_SHADE_ALPHA, 6, 6, 14)) }
+        root.addView(headerShade, FrameLayout.LayoutParams(-1, dp(58), Gravity.TOP))
+        topFade = View(this).apply { background = fadeDrawable(TOP_FADE_ALPHA, 0) }
+        root.addView(topFade, FrameLayout.LayoutParams(-1, dp(46), Gravity.TOP).apply { topMargin = dp(58) })
 
         header = FrameLayout(this).apply { setPadding(dp(14), dp(8), dp(14), dp(8)) }
 
@@ -274,6 +301,10 @@ class MainActivity : Activity() {
         pullBlob.addView(pullIcon, FrameLayout.LayoutParams(-1, -1))
         pullBlob.alpha = 0f
         root.addView(pullBlob, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+
+        // ---- Soft dark fade behind the bottom toolbar (sits under the pills) ----
+        bottomFade = View(this).apply { background = fadeDrawable(0, BOTTOM_FADE_ALPHA) }
+        root.addView(bottomFade, FrameLayout.LayoutParams(-1, dp(150), Gravity.BOTTOM))
 
         // ---- Floating liquid-glass toolbar ----
         val navPill = glassBlur()
@@ -366,6 +397,12 @@ class MainActivity : Activity() {
 
             (headerBg.layoutParams as FrameLayout.LayoutParams).also { it.height = headerBottom }
                 .let { headerBg.layoutParams = it }
+            (headerShade.layoutParams as FrameLayout.LayoutParams).also { it.height = headerBottom }
+                .let { headerShade.layoutParams = it }
+            (topFade.layoutParams as FrameLayout.LayoutParams).also { it.topMargin = headerBottom }
+                .let { topFade.layoutParams = it }
+            (bottomFade.layoutParams as FrameLayout.LayoutParams).also { it.height = navInsetPx + dp(150) }
+                .let { bottomFade.layoutParams = it }
             (header.layoutParams as FrameLayout.LayoutParams).also { it.topMargin = statusInsetPx }
                 .let { header.layoutParams = it }
             (blurTarget.layoutParams as FrameLayout.LayoutParams).also { it.topMargin = headerBottom }

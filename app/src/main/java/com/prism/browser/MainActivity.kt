@@ -72,8 +72,13 @@ private val GLASS_TINT_POPUP = Color.argb(170, 44, 36, 92)
 
 /** Soft fade behind the top header and bottom toolbar. Raise alpha to make it darker. */
 private const val TOP_SHADE_ALPHA = 55      // darkening over the header bar
-private const val TOP_FADE_ALPHA = 150      // fade that melts the header into the page
-private const val BOTTOM_FADE_ALPHA = 190   // fade behind the bottom toolbar
+private const val TOP_FADE_ALPHA = 110      // fade that melts the header into the page
+private const val BOTTOM_FADE_ALPHA = 140   // fade behind the bottom toolbar
+
+/** Progressive edge blur (page content blurs more the closer it gets to the screen edge). */
+private const val EDGE_BLUR_STRIPS = 7      // more strips = smoother ramp
+private const val EDGE_BLUR_MAX_RADIUS = 20f // blur radius at the very edge (max ~25)
+private const val EDGE_BLUR_DARKEN = 70     // extra darkening (alpha) of the blur at the very edge
 
 class MainActivity : Activity() {
     private enum class Bar { EXPANDED, COMPACT, EDITING }
@@ -99,6 +104,9 @@ class MainActivity : Activity() {
     private lateinit var headerShade: View
     private lateinit var topFade: View
     private lateinit var bottomFade: View
+    private lateinit var topBlurStack: LinearLayout
+    private lateinit var bottomBlurStack: LinearLayout
+    private val pendingStrips = mutableListOf<Triple<BlurView, Float, Int>>()
     private lateinit var headerTitle: TextView
     private lateinit var pullBlob: FrameLayout
     private lateinit var pullIcon: View
@@ -181,6 +189,24 @@ class MainActivity : Activity() {
             .setOverlayColor(Color.argb(60, 96, 78, 190))
     }
 
+    /**
+     * A stack of stacked BlurViews that fakes a progressive blur: the strip nearest the screen
+     * edge is blurred the most, the strip nearest the content is barely blurred, so the blur
+     * fades smoothly into the page. Strips are bound to the page after the layout is attached.
+     */
+    private fun edgeBlurStack(edgeAtTop: Boolean): LinearLayout {
+        val stack = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        for (i in 0 until EDGE_BLUR_STRIPS) {
+            // t = 1 at the strip touching the screen edge, ~0 at the strip touching the page.
+            val t = if (edgeAtTop) (EDGE_BLUR_STRIPS - i).toFloat() / EDGE_BLUR_STRIPS
+            else (i + 1).toFloat() / EDGE_BLUR_STRIPS
+            val strip = BlurView(this)
+            stack.addView(strip, LinearLayout.LayoutParams(-1, 0, 1f))
+            pendingStrips.add(Triple(strip, EDGE_BLUR_MAX_RADIUS * t, (EDGE_BLUR_DARKEN * t).toInt()))
+        }
+        return stack
+    }
+
     /** Vertical black gradient; [fromAlpha] at the top edge, [toAlpha] at the bottom edge. */
     private fun fadeDrawable(fromAlpha: Int, toAlpha: Int): GradientDrawable {
         val mid = (fromAlpha + toAlpha) / 2
@@ -232,11 +258,14 @@ class MainActivity : Activity() {
         headerBg = View(this).apply { setBackgroundColor(headerColor) }
         root.addView(headerBg, FrameLayout.LayoutParams(-1, dp(58), Gravity.TOP))
 
-        // Slightly darkens the header bar, and a soft fade melts its lower edge into the page.
+        // Slightly darkens the header bar, and a soft progressive blur + fade melts its lower
+        // edge into the page.
         headerShade = View(this).apply { setBackgroundColor(Color.argb(TOP_SHADE_ALPHA, 6, 6, 14)) }
         root.addView(headerShade, FrameLayout.LayoutParams(-1, dp(58), Gravity.TOP))
+        topBlurStack = edgeBlurStack(edgeAtTop = true)
+        root.addView(topBlurStack, FrameLayout.LayoutParams(-1, dp(50), Gravity.TOP).apply { topMargin = dp(58) })
         topFade = View(this).apply { background = fadeDrawable(TOP_FADE_ALPHA, 0) }
-        root.addView(topFade, FrameLayout.LayoutParams(-1, dp(46), Gravity.TOP).apply { topMargin = dp(58) })
+        root.addView(topFade, FrameLayout.LayoutParams(-1, dp(50), Gravity.TOP).apply { topMargin = dp(58) })
 
         header = FrameLayout(this).apply { setPadding(dp(14), dp(8), dp(14), dp(8)) }
 
@@ -302,7 +331,9 @@ class MainActivity : Activity() {
         pullBlob.alpha = 0f
         root.addView(pullBlob, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP or Gravity.CENTER_HORIZONTAL))
 
-        // ---- Soft dark fade behind the bottom toolbar (sits under the pills) ----
+        // ---- Progressive blur + soft dark fade behind the bottom toolbar (under the pills) ----
+        bottomBlurStack = edgeBlurStack(edgeAtTop = false)
+        root.addView(bottomBlurStack, FrameLayout.LayoutParams(-1, dp(150), Gravity.BOTTOM))
         bottomFade = View(this).apply { background = fadeDrawable(0, BOTTOM_FADE_ALPHA) }
         root.addView(bottomFade, FrameLayout.LayoutParams(-1, dp(150), Gravity.BOTTOM))
 
@@ -389,6 +420,12 @@ class MainActivity : Activity() {
         setContentView(root)
 
         listOf(navPill, addressPill, reloadPill).forEach { bindBlur(it) }
+        pendingStrips.forEach { (strip, radius, darken) ->
+            strip.setupWith(blurTarget)
+                .setFrameClearDrawable(rootView.background)
+                .setBlurRadius(radius.coerceIn(1f, 25f))
+                .setOverlayColor(Color.argb(darken, 6, 6, 14))
+        }
 
         root.setOnApplyWindowInsetsListener { _, insets ->
             statusInsetPx = insets.systemWindowInsetTop
@@ -399,8 +436,12 @@ class MainActivity : Activity() {
                 .let { headerBg.layoutParams = it }
             (headerShade.layoutParams as FrameLayout.LayoutParams).also { it.height = headerBottom }
                 .let { headerShade.layoutParams = it }
+            (topBlurStack.layoutParams as FrameLayout.LayoutParams).also { it.topMargin = headerBottom }
+                .let { topBlurStack.layoutParams = it }
             (topFade.layoutParams as FrameLayout.LayoutParams).also { it.topMargin = headerBottom }
                 .let { topFade.layoutParams = it }
+            (bottomBlurStack.layoutParams as FrameLayout.LayoutParams).also { it.height = navInsetPx + dp(150) }
+                .let { bottomBlurStack.layoutParams = it }
             (bottomFade.layoutParams as FrameLayout.LayoutParams).also { it.height = navInsetPx + dp(150) }
                 .let { bottomFade.layoutParams = it }
             (header.layoutParams as FrameLayout.LayoutParams).also { it.topMargin = statusInsetPx }

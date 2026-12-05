@@ -63,6 +63,13 @@ import kotlin.math.abs
 /** Set to false to disable the AGSL edge-refraction "lens" on glass pills (Android 13+ only). */
 private const val LENS_EFFECT = true
 
+/** Backdrop blur radius for glass pills / popups. Lower = clearer glass, higher = frostier. */
+private const val GLASS_BLUR_RADIUS = 4f
+
+/** Colored tint applied to the glass bars (ARGB). Raise alpha for stronger color. */
+private val GLASS_TINT = Color.argb(90, 100, 82, 200)
+private val GLASS_TINT_POPUP = Color.argb(170, 44, 36, 92)
+
 class MainActivity : Activity() {
     private enum class Bar { EXPANDED, COMPACT, EDITING }
 
@@ -142,7 +149,7 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------------------------------
 
     /** Blurred glass pill that samples the webpage behind it (used over page content). */
-    private fun glassBlur(tint: Int = Color.argb(56, 30, 32, 42), cornerDp: Float = -1f): GlassBlurView =
+    private fun glassBlur(tint: Int = GLASS_TINT, cornerDp: Float = -1f): GlassBlurView =
         GlassBlurView(this, if (cornerDp >= 0f) dp(cornerDp.toInt()).toFloat() else -1f).apply {
             background = LiquidGlassDrawable(this@MainActivity, tint, cornerDp)
             clipToOutline = true
@@ -150,7 +157,7 @@ class MainActivity : Activity() {
         }
 
     /** Flat glass pill (no backdrop blur) used on the solid header bar and in overlays. */
-    private fun glassFlat(themed: Boolean = true, cornerDp: Float = -1f, tint: Int = Color.argb(40, 255, 255, 255)): FrameLayout {
+    private fun glassFlat(themed: Boolean = true, cornerDp: Float = -1f, tint: Int = Color.argb(70, 160, 140, 255)): FrameLayout {
         val drawable = LiquidGlassDrawable(this, tint, cornerDp)
         if (themed) headerGlass.add(drawable)
         return FrameLayout(this).apply {
@@ -159,11 +166,11 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun bindBlur(pill: BlurView, radius: Float = 10f) {
+    private fun bindBlur(pill: BlurView, radius: Float = GLASS_BLUR_RADIUS) {
         pill.setupWith(blurTarget)
             .setFrameClearDrawable(rootView.background)
             .setBlurRadius(radius)
-            .setOverlayColor(Color.argb(18, 35, 37, 46))
+            .setOverlayColor(Color.argb(60, 96, 78, 190))
     }
 
     private fun addSquish(v: View) {
@@ -390,7 +397,7 @@ class MainActivity : Activity() {
         headerTitle.setTextColor(inkColor)
         headerIcons.forEach { (it as IconButtonView).setInkColor(inkColor) }
         headerGlass.forEach {
-            it.setTintColor(if (dark) Color.argb(40, 255, 255, 255) else Color.argb(30, 0, 0, 0))
+            it.setTintColor(if (dark) Color.argb(70, 160, 140, 255) else Color.argb(50, 90, 70, 200))
         }
         @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility =
@@ -541,6 +548,12 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------------------------------
 
     private fun handlePullTouch(event: MotionEvent) {
+        // Never start a pull-to-refresh while pinching with two fingers.
+        if (event.pointerCount > 1) {
+            if (pulling) releasePull()
+            pullStartY = -1f
+            return
+        }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 pullStartY = if (webView.scrollY == 0) event.rawY else -1f
@@ -654,7 +667,9 @@ class MainActivity : Activity() {
             loadsImagesAutomatically = true
             useWideViewPort = true
             loadWithOverviewMode = true
-            builtInZoomControls = false
+            // Two-finger pinch zoom (on-screen +/- controls stay hidden).
+            setSupportZoom(true)
+            builtInZoomControls = true
             displayZoomControls = false
             javaScriptCanOpenWindowsAutomatically = false
             setSupportMultipleWindows(false)
@@ -751,7 +766,7 @@ class MainActivity : Activity() {
         updateHeaderTitle()
         val html = """
             <!doctype html>
-            <html><head><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+            <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
             <link rel="preconnect" href="https://fonts.googleapis.com">
             <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
             <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
@@ -957,7 +972,7 @@ class MainActivity : Activity() {
                     orientation = LinearLayout.VERTICAL
                     background = LiquidGlassDrawable(
                         this@MainActivity,
-                        if (i == currentTab) Color.argb(90, 190, 174, 255) else Color.argb(40, 255, 255, 255),
+                        if (i == currentTab) Color.argb(110, 190, 174, 255) else Color.argb(70, 160, 140, 255),
                         22f
                     )
                     clipToOutline = true
@@ -1047,7 +1062,7 @@ class MainActivity : Activity() {
         }
         rootView.addView(scrim, FrameLayout.LayoutParams(-1, -1))
 
-        val popup = glassBlur(Color.argb(150, 24, 26, 34), 24f)
+        val popup = glassBlur(GLASS_TINT_POPUP, 24f)
         val list = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(8), 0, dp(8))
@@ -1079,7 +1094,7 @@ class MainActivity : Activity() {
             topMargin = statusInsetPx + dp(58) + dp(6)
             rightMargin = dp(14)
         })
-        bindBlur(popup, 14f)
+        bindBlur(popup)
 
         popup.pivotX = dp(159).toFloat()
         popup.pivotY = 0f
@@ -1163,7 +1178,7 @@ class MainActivity : Activity() {
         rootView.addView(scrim, FrameLayout.LayoutParams(-1, -1))
 
         val maxH = (resources.displayMetrics.heightPixels * 0.62f).toInt()
-        val sheet = glassBlur(Color.argb(150, 24, 26, 34), 30f)
+        val sheet = glassBlur(GLASS_TINT_POPUP, 30f)
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(16), dp(18), dp(12))
@@ -1199,7 +1214,7 @@ class MainActivity : Activity() {
             rightMargin = dp(10)
             bottomMargin = navInsetPx + dp(10)
         })
-        bindBlur(sheet, 14f)
+        bindBlur(sheet)
 
         fun render() {
             listBox.removeAllViews()
